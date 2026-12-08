@@ -108,19 +108,10 @@ func (c *Context) QuitUserDevice(uid string, deviceFlag int) error {
 func (c *Context) SendMessageBatch(req *MsgSendBatch) error {
 	resp, err := network.Post(c.cfg.WuKongIM.APIURL+"/message/sendbatch", []byte(util.ToJson(req)), c.wkIMManagerTokenHeader())
 	if err != nil {
-		return err
+		return newIMSendTransportError("SendMessageBatch", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		if resp.StatusCode == http.StatusBadRequest {
-			resultMap, err := util.JsonToMap(resp.Body)
-			if err != nil {
-				return err
-			}
-			if resultMap != nil && resultMap["msg"] != nil {
-				return fmt.Errorf("IM服务[SendMessageBatch]失败！ -> %s", resultMap["msg"])
-			}
-		}
-		return fmt.Errorf("IM服务[SendMessageBatch]返回状态[%d]失败！", resp.StatusCode)
+		return parseIMSendHTTPFailure("SendMessageBatch", resp)
 	}
 	return nil
 
@@ -136,19 +127,10 @@ func (c *Context) SendMessage(req *MsgSendReq) error {
 func (c *Context) SendMessageWithResult(req *MsgSendReq) (*MsgSendResp, error) {
 	resp, err := network.Post(c.cfg.WuKongIM.APIURL+"/message/send", []byte(util.ToJson(req)), c.wkIMManagerTokenHeader())
 	if err != nil {
-		return nil, err
+		return nil, newIMSendTransportError("SendMessage", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		if resp.StatusCode == http.StatusBadRequest {
-			resultMap, err := util.JsonToMap(resp.Body)
-			if err != nil {
-				return nil, err
-			}
-			if resultMap != nil && resultMap["msg"] != nil {
-				return nil, fmt.Errorf("IM服务[SendMessage]失败！ -> %s", resultMap["msg"])
-			}
-		}
-		return nil, fmt.Errorf("IM服务[SendMessage]返回状态[%d]失败！", resp.StatusCode)
+		return nil, parseIMSendHTTPFailure("SendMessage", resp)
 	} else {
 		dataResult := gjson.Get(resp.Body, "data")
 
@@ -161,6 +143,159 @@ func (c *Context) SendMessageWithResult(req *MsgSendReq) (*MsgSendResp, error) {
 			ClientMsgNo: clientMsgNo,
 		}, nil
 	}
+}
+
+const (
+	IMSendOutcomePreProposalRejected     = "pre_proposal_rejected"
+	IMSendOutcomeUnknown                 = "outcome_unknown"
+	IMSendOutcomeCommittedDispatchFailed = "committed_dispatch_unavailable"
+	IMSendOutcomeRejected                = "rejected"
+
+	IMSendErrorCodeMessageConflict                    = "message_conflict"
+	IMSendErrorCodeInvalidClientMsgNo                 = "invalid_client_msg_no"
+	IMSendErrorCodeMissingClientMsgNo                 = "missing_client_msg_no"
+	IMSendErrorCodeIdempotencyKeyUnsupportedNoPersist = "idempotency_key_unsupported_for_no_persist"
+	IMSendErrorCodeInvalidRequest                     = "invalid_request"
+)
+
+// IMSendError carries structured failure metadata from WuKongIM /message/send
+// and /message/sendbatch while preserving backwards-compatible Error() formatting.
+type IMSendError struct {
+	Op                   string
+	HTTPStatus           int
+	ErrorCode            string
+	SendOutcome          string
+	Msg                  string
+	ClientMsgNo          string
+	ClientMsgNoGenerated bool
+	MessageID            int64
+	MessageSeq           uint32
+	RetrySubscribers     []string
+	RetryClientMsgNos    []string
+	TransportErr         error
+}
+
+func (e *IMSendError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.TransportErr != nil {
+		return e.TransportErr.Error()
+	}
+	if e.HTTPStatus == http.StatusBadRequest && e.Msg != "" {
+		return fmt.Sprintf("IM服务[%s]失败！ -> %s", e.Op, e.Msg)
+	}
+	return fmt.Sprintf("IM服务[%s]返回状态[%d]失败！", e.Op, e.HTTPStatus)
+}
+
+func (e *IMSendError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.TransportErr
+}
+
+func newIMSendTransportError(op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	outcome := IMSendOutcomeUnknown
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "connection refused") ||
+		strings.Contains(lower, "no such host") ||
+		strings.Contains(lower, "unsupported protocol scheme") {
+		outcome = IMSendOutcomePreProposalRejected
+	}
+	return &IMSendError{
+		Op:           op,
+		SendOutcome:  outcome,
+		Msg:          err.Error(),
+		TransportErr: err,
+	}
+}
+
+func parseIMSendHTTPFailure(op string, resp *rest.Response) error {
+	imErr := &IMSendError{
+		Op:         op,
+		HTTPStatus: resp.StatusCode,
+	}
+	if strings.TrimSpace(resp.Body) != "" && gjson.Valid(resp.Body) {
+		imErr.Msg = gjson.Get(resp.Body, "msg").String()
+		imErr.ErrorCode = gjson.Get(resp.Body, "error_code").String()
+		imErr.SendOutcome = gjson.Get(resp.Body, "send_outcome").String()
+		imErr.ClientMsgNo = gjson.Get(resp.Body, "client_msg_no").String()
+		imErr.ClientMsgNoGenerated = gjson.Get(resp.Body, "client_msg_no_generated").Bool()
+		imErr.MessageID = gjson.Get(resp.Body, "message_id").Int()
+		imErr.MessageSeq = uint32(gjson.Get(resp.Body, "message_seq").Uint())
+		for _, item := range gjson.Get(resp.Body, "retry_subscribers").Array() {
+			imErr.RetrySubscribers = append(imErr.RetrySubscribers, item.String())
+		}
+		for _, item := range gjson.Get(resp.Body, "retry_client_msg_nos").Array() {
+			imErr.RetryClientMsgNos = append(imErr.RetryClientMsgNos, item.String())
+		}
+	}
+	if imErr.SendOutcome == "" {
+		switch {
+		case resp.StatusCode >= 400 && resp.StatusCode < 500:
+			imErr.SendOutcome = IMSendOutcomeRejected
+		case resp.StatusCode >= 500:
+			imErr.SendOutcome = IMSendOutcomeUnknown
+		}
+	}
+	return imErr
+}
+
+func AsIMSendError(err error) (*IMSendError, bool) {
+	var target *IMSendError
+	if errors.As(err, &target) && target != nil {
+		return target, true
+	}
+	return nil, false
+}
+
+func IsIMSendConflict(err error) bool {
+	imErr, ok := AsIMSendError(err)
+	if !ok {
+		return false
+	}
+	return imErr.HTTPStatus == http.StatusBadRequest &&
+		(imErr.ErrorCode == IMSendErrorCodeMessageConflict ||
+			strings.Contains(imErr.Msg, "client_msg_no already used for different message content"))
+}
+
+func IsIMSendInvalidClientMsgNo(err error) bool {
+	imErr, ok := AsIMSendError(err)
+	if !ok {
+		return false
+	}
+	return imErr.HTTPStatus == http.StatusBadRequest &&
+		(imErr.ErrorCode == IMSendErrorCodeInvalidClientMsgNo ||
+			imErr.ErrorCode == IMSendErrorCodeMissingClientMsgNo ||
+			imErr.ErrorCode == IMSendErrorCodeIdempotencyKeyUnsupportedNoPersist)
+}
+
+func IsIMSendDeterministicReject(err error) bool {
+	imErr, ok := AsIMSendError(err)
+	return ok && imErr.HTTPStatus >= 400 && imErr.HTTPStatus < 500
+}
+
+func IsIMSendPreProposalRejected(err error) bool {
+	imErr, ok := AsIMSendError(err)
+	return ok && imErr.SendOutcome == IMSendOutcomePreProposalRejected
+}
+
+func IsIMSendCommittedDispatchUnavailable(err error) bool {
+	imErr, ok := AsIMSendError(err)
+	return ok && (imErr.SendOutcome == IMSendOutcomeCommittedDispatchFailed ||
+		imErr.ErrorCode == IMSendOutcomeCommittedDispatchFailed)
+}
+
+func IsIMSendOutcomeUnknown(err error) bool {
+	imErr, ok := AsIMSendError(err)
+	if !ok {
+		return false
+	}
+	return imErr.SendOutcome == IMSendOutcomeUnknown
 }
 
 // SendFriendApply 发送好友申请请求
@@ -796,14 +931,15 @@ type UserBaseVo struct {
 
 // MsgSendReq 发送消息请求
 type MsgSendReq struct {
-	Header      MsgHeader `json:"header"`       // 消息头
-	Setting     uint8     `json:"setting"`      // setting
-	FromUID     string    `json:"from_uid"`     // 模拟发送者的UID
-	ChannelID   string    `json:"channel_id"`   // 频道ID
-	ChannelType uint8     `json:"channel_type"` // 频道类型
-	StreamNo    string    `json:"stream_no"`    // 消息流号
-	Subscribers []string  `json:"subscribers"`  // 订阅者 如果此字段有值，表示消息只发给指定的订阅者
-	Payload     []byte    `json:"payload"`      // 消息内容
+	Header      MsgHeader `json:"header"`                 // 消息头
+	Setting     uint8     `json:"setting"`                // setting
+	ClientMsgNo string    `json:"client_msg_no,omitempty"` // 调用方生成的消息幂等编号（为空时省略，保持一次性旧调用兼容）
+	FromUID     string    `json:"from_uid"`               // 模拟发送者的UID
+	ChannelID   string    `json:"channel_id"`             // 频道ID
+	ChannelType uint8     `json:"channel_type"`           // 频道类型
+	StreamNo    string    `json:"stream_no"`              // 消息流号
+	Subscribers []string  `json:"subscribers"`            // 订阅者 如果此字段有值，表示消息只发给指定的订阅者
+	Payload     []byte    `json:"payload"`                // 消息内容
 }
 
 type MsgSendResp struct {
@@ -814,10 +950,12 @@ type MsgSendResp struct {
 
 // MsgSendBatch 给一批用户发送消息请求
 type MsgSendBatch struct {
-	Header      MsgHeader `json:"header"`      // 消息头
-	FromUID     string    `json:"from_uid"`    // 模拟发送者的UID
-	Subscribers []string  `json:"subscribers"` // 订阅者 如果此字段有值，表示消息只发给指定的订阅者
-	Payload     []byte    `json:"payload"`     // 消息内容
+	Header       MsgHeader `json:"header"`                  // 消息头
+	ClientMsgNo  string    `json:"client_msg_no,omitempty"`  // 批次级消息幂等编号
+	ClientMsgNos []string  `json:"client_msg_nos,omitempty"` // 与 subscribers 一一对应的逐项消息幂等编号
+	FromUID      string    `json:"from_uid"`                // 模拟发送者的UID
+	Subscribers  []string  `json:"subscribers"`             // 订阅者 如果此字段有值，表示消息只发给指定的订阅者
+	Payload      []byte    `json:"payload"`                 // 消息内容
 }
 
 func (m *MsgSendReq) String() string {

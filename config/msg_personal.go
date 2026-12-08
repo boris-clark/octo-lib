@@ -15,6 +15,7 @@ import (
 type PersonalMsgOptions struct {
 	Header      MsgHeader
 	Setting     uint8
+	ClientMsgNo string
 	StreamNo    string
 	Subscribers []string
 }
@@ -67,6 +68,7 @@ func NewPersonalMsgSendReq(
 	return &MsgSendReq{
 		Header:      opts.Header,
 		Setting:     opts.Setting,
+		ClientMsgNo: opts.ClientMsgNo,
 		FromUID:     fromUID,
 		ChannelID:   channelID,
 		ChannelType: common.ChannelTypePerson.Uint8(),
