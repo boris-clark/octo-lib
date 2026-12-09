@@ -298,6 +298,36 @@ func IsIMSendOutcomeUnknown(err error) bool {
 	return imErr.SendOutcome == IMSendOutcomeUnknown
 }
 
+// IMGetMessageByClientMsgNo looks up a single persisted message in WuKongIM via
+// GET /message/byclientmsgno. When fromUID is non-empty, it passes from_uid so
+// WuKongIM scopes the lookup to (channel_id, channel_type, from_uid, client_msg_no).
+// Returns (nil, nil) on HTTP 404 (not found).
+func (c *Context) IMGetMessageByClientMsgNo(channelID string, channelType uint8, fromUID string, clientMsgNo string) (*MessageResp, error) {
+	params := map[string]string{
+		"channel_id":    channelID,
+		"channel_type":  fmt.Sprintf("%d", channelType),
+		"client_msg_no": clientMsgNo,
+	}
+	if strings.TrimSpace(fromUID) != "" {
+		params["from_uid"] = fromUID
+	}
+	resp, err := network.Get(c.cfg.WuKongIM.APIURL+"/message/byclientmsgno", params, c.wkIMManagerTokenHeader())
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
+	if err := c.handlerIMError(resp); err != nil {
+		return nil, err
+	}
+	var msg *MessageResp
+	if err := util.ReadJsonByByte([]byte(resp.Body), &msg); err != nil {
+		return nil, err
+	}
+	return msg, nil
+}
+
 // SendFriendApply 发送好友申请请求
 func (c *Context) SendFriendApply(req *MsgFriendApplyReq) error {
 

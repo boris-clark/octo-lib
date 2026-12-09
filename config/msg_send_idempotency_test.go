@@ -163,3 +163,47 @@ func TestSendMessageErrorClassification(t *testing.T) {
 		})
 	}
 }
+
+func TestIMGetMessageByClientMsgNo(t *testing.T) {
+	t.Run("200 returns decoded persisted message and forwards from_uid", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			require.Equal(t, "/message/byclientmsgno", r.URL.Path)
+			assert.Equal(t, "grp-1", r.URL.Query().Get("channel_id"))
+			assert.Equal(t, "2", r.URL.Query().Get("channel_type"))
+			assert.Equal(t, "k-123", r.URL.Query().Get("client_msg_no"))
+			assert.Equal(t, "u-alice", r.URL.Query().Get("from_uid"))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"header":{"red_dot":1},"message_id":99001,"message_idstr":"99001","message_seq":5,"client_msg_no":"k-123","from_uid":"u-alice","channel_id":"grp-1","channel_type":2,"payload":"eyJ0eXBlIjoxLCJjb250ZW50IjoiaGkifQ=="}`))
+		}))
+		defer srv.Close()
+
+		cfg := New()
+		cfg.WuKongIM.APIURL = srv.URL
+		ctx := NewContext(cfg)
+
+		msg, err := ctx.IMGetMessageByClientMsgNo("grp-1", 2, "u-alice", "k-123")
+		require.NoError(t, err)
+		require.NotNil(t, msg)
+		assert.Equal(t, int64(99001), msg.MessageID)
+		assert.Equal(t, uint32(5), msg.MessageSeq)
+		assert.Equal(t, "k-123", msg.ClientMsgNo)
+		assert.Equal(t, "u-alice", msg.FromUID)
+		assert.Equal(t, `{"type":1,"content":"hi"}`, string(msg.Payload))
+	})
+
+	t.Run("404 returns nil without error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"status":404}`))
+		}))
+		defer srv.Close()
+
+		cfg := New()
+		cfg.WuKongIM.APIURL = srv.URL
+		ctx := NewContext(cfg)
+
+		msg, err := ctx.IMGetMessageByClientMsgNo("grp-1", 2, "u-alice", "missing-key")
+		require.NoError(t, err)
+		assert.Nil(t, msg)
+	})
+}
