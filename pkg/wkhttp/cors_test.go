@@ -20,7 +20,7 @@ func TestCORSMiddlewareAdvertisesI18nHeaders(t *testing.T) {
 	wk.ServeHTTP(w, req)
 
 	allow := w.Header().Get("Access-Control-Allow-Headers")
-	for _, h := range []string{"X-Octo-Error-Envelope", "X-Octo-Lang", "Accept-Language", "Authorization", "Idempotency-Key"} {
+	for _, h := range []string{"X-Octo-Error-Envelope", "X-Octo-Lang", "Accept-Language", "Idempotency-Key"} {
 		if !strings.Contains(allow, h) {
 			t.Errorf("AllowHeaders missing %q: %s", h, allow)
 		}

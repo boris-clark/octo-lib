@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/Mininglamp-OSS/octo-lib/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -203,6 +204,26 @@ func TestIMGetMessageByClientMsgNo(t *testing.T) {
 		ctx := NewContext(cfg)
 
 		msg, err := ctx.IMGetMessageByClientMsgNo("grp-1", 2, "u-alice", "missing-key")
+		require.NoError(t, err)
+		assert.Nil(t, msg)
+	})
+
+	t.Run("person channel normalizes recipient UID to stored fakeChannelID", func(t *testing.T) {
+		wantFake := common.GetFakeChannelIDWith("u-alice", "u-bob")
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, wantFake, r.URL.Query().Get("channel_id"))
+			assert.Equal(t, "1", r.URL.Query().Get("channel_type"))
+			assert.Equal(t, "u-alice", r.URL.Query().Get("from_uid"))
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"status":404}`))
+		}))
+		defer srv.Close()
+
+		cfg := New()
+		cfg.WuKongIM.APIURL = srv.URL
+		ctx := NewContext(cfg)
+
+		msg, err := ctx.IMGetMessageByClientMsgNo("u-bob", 1, "u-alice", "dm-k-1")
 		require.NoError(t, err)
 		assert.Nil(t, msg)
 	})

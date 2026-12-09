@@ -300,11 +300,16 @@ func IsIMSendOutcomeUnknown(err error) bool {
 
 // IMGetMessageByClientMsgNo looks up a single persisted message in WuKongIM via
 // GET /message/byclientmsgno. When fromUID is non-empty, it passes from_uid so
-// WuKongIM scopes the lookup to (channel_id, channel_type, from_uid, client_msg_no).
+// WuKongIM scopes the lookup to (channel_id, channel_type, from_uid, client_msg_no)
+// and normalizes person-channel recipient UIDs to the canonical stored fakeChannelID.
 // Returns (nil, nil) on HTTP 404 (not found).
 func (c *Context) IMGetMessageByClientMsgNo(channelID string, channelType uint8, fromUID string, clientMsgNo string) (*MessageResp, error) {
+	lookupChannelID := channelID
+	if channelType == common.ChannelTypePerson.Uint8() && !common.IsFakeChannel(channelID) && strings.TrimSpace(fromUID) != "" {
+		lookupChannelID = common.GetFakeChannelIDWith(fromUID, channelID)
+	}
 	params := map[string]string{
-		"channel_id":    channelID,
+		"channel_id":    lookupChannelID,
 		"channel_type":  fmt.Sprintf("%d", channelType),
 		"client_msg_no": clientMsgNo,
 	}
