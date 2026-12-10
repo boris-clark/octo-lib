@@ -228,3 +228,68 @@ func TestIMGetMessageByClientMsgNo(t *testing.T) {
 		assert.Nil(t, msg)
 	})
 }
+
+func TestSendMessageBatchWithResultParsesPerItemOutcomes(t *testing.T) {
+	t.Run("200 partial batch exposes per-subscriber accepted and outcome_unknown items", func(t *testing.T) {
+		var captured map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			require.Equal(t, "/message/sendbatch", r.URL.Path)
+			raw, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			require.NoError(t, json.Unmarshal(raw, &captured))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"client_msg_no_generated":false,"fail_uids":["u2"],"fail_outcomes":["outcome_unknown"],"reason":["rpc timeout"],"retry_subscribers":["u2"],"retry_client_msg_nos":["k-u2"],"results":[{"subscriber":"u1","outcome":"accepted","retryable":false,"client_msg_no":"k-u1","message_id":91001,"message_seq":1},{"subscriber":"u2","outcome":"outcome_unknown","error_code":"outcome_unknown","reason":"rpc timeout","retryable":true,"client_msg_no":"k-u2"}]}`))
+		}))
+		defer srv.Close()
+
+		cfg := New()
+		cfg.WuKongIM.APIURL = srv.URL
+		ctx := NewContext(cfg)
+
+		resp, err := ctx.SendMessageBatchWithResult(&MsgSendBatch{
+			FromUID:      "u_10000",
+			Subscribers:  []string{"u1", "u2"},
+			ClientMsgNos: []string{"k-u1", "k-u2"},
+			Payload:      []byte(`{"type":1,"content":"broadcast"}`),
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		require.Len(t, resp.Results, 2)
+		assert.Equal(t, []any{"k-u1", "k-u2"}, captured["client_msg_nos"])
+		assert.Equal(t, "accepted", resp.Results[0].Outcome)
+		assert.Equal(t, int64(91001), resp.Results[0].MessageID)
+		assert.Equal(t, "outcome_unknown", resp.Results[1].Outcome)
+		assert.True(t, resp.Results[1].Retryable)
+		assert.Equal(t, []string{"u2"}, resp.RetrySubscribers)
+		assert.Equal(t, []string{"k-u2"}, resp.RetryClientMsgNos)
+	})
+
+	t.Run("503 whole-batch outcome_unknown preserves BatchResults and retry keys on IMSendError", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"status":503,"error_code":"outcome_unknown","send_outcome":"outcome_unknown","msg":"channel send outcome unknown","retry_subscribers":["u1","u2"],"retry_client_msg_nos":["k-u1","k-u2"],"results":[{"subscriber":"u1","outcome":"outcome_unknown","error_code":"outcome_unknown","retryable":true,"client_msg_no":"k-u1"},{"subscriber":"u2","outcome":"pre_proposal_rejected","error_code":"pre_proposal_rejected","retryable":true,"client_msg_no":"k-u2"}]}`))
+		}))
+		defer srv.Close()
+
+		cfg := New()
+		cfg.WuKongIM.APIURL = srv.URL
+		ctx := NewContext(cfg)
+
+		resp, err := ctx.SendMessageBatchWithResult(&MsgSendBatch{
+			FromUID:      "u_10000",
+			Subscribers:  []string{"u1", "u2"},
+			ClientMsgNos: []string{"k-u1", "k-u2"},
+			Payload:      []byte(`{"type":1,"content":"broadcast"}`),
+		})
+		assert.Nil(t, resp)
+		require.Error(t, err)
+		assert.True(t, IsIMSendOutcomeUnknown(err))
+		imErr, ok := AsIMSendError(err)
+		require.True(t, ok)
+		require.Len(t, imErr.BatchResults, 2)
+		assert.Equal(t, "outcome_unknown", imErr.BatchResults[0].Outcome)
+		assert.Equal(t, "k-u1", imErr.BatchResults[0].ClientMsgNo)
+		assert.Equal(t, "pre_proposal_rejected", imErr.BatchResults[1].Outcome)
+		assert.Equal(t, []string{"k-u1", "k-u2"}, imErr.RetryClientMsgNos)
+	})
+}

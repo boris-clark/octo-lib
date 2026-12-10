@@ -106,15 +106,28 @@ func (c *Context) QuitUserDevice(uid string, deviceFlag int) error {
 
 // SendMessageBatch 给一批用户发送消息
 func (c *Context) SendMessageBatch(req *MsgSendBatch) error {
+	_, err := c.SendMessageBatchWithResult(req)
+	return err
+}
+
+// SendMessageBatchWithResult posts to WuKongIM /message/sendbatch and parses
+// structured per-subscriber results (including partial-failure HTTP 200 bodies
+// and retryable HTTP 503 *IMSendError payloads).
+func (c *Context) SendMessageBatchWithResult(req *MsgSendBatch) (*MsgSendBatchResp, error) {
 	resp, err := network.Post(c.cfg.WuKongIM.APIURL+"/message/sendbatch", []byte(util.ToJson(req)), c.wkIMManagerTokenHeader())
 	if err != nil {
-		return newIMSendTransportError("SendMessageBatch", err)
+		return nil, newIMSendTransportError("SendMessageBatch", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return parseIMSendHTTPFailure("SendMessageBatch", resp)
+		return nil, parseIMSendHTTPFailure("SendMessageBatch", resp)
 	}
-	return nil
-
+	out := &MsgSendBatchResp{}
+	if strings.TrimSpace(resp.Body) != "" && gjson.Valid(resp.Body) {
+		if err := util.ReadJsonByByte([]byte(resp.Body), out); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // SendMessage 发送消息
@@ -172,6 +185,7 @@ type IMSendError struct {
 	MessageSeq           uint32
 	RetrySubscribers     []string
 	RetryClientMsgNos    []string
+	BatchResults         []MsgSendBatchItemResult
 	TransportErr         error
 }
 
@@ -232,6 +246,12 @@ func parseIMSendHTTPFailure(op string, resp *rest.Response) error {
 		}
 		for _, item := range gjson.Get(resp.Body, "retry_client_msg_nos").Array() {
 			imErr.RetryClientMsgNos = append(imErr.RetryClientMsgNos, item.String())
+		}
+		if rawResults := gjson.Get(resp.Body, "results"); rawResults.IsArray() {
+			var parsedResults []MsgSendBatchItemResult
+			if err := util.ReadJsonByByte([]byte(rawResults.Raw), &parsedResults); err == nil {
+				imErr.BatchResults = parsedResults
+			}
 		}
 	}
 	if imErr.SendOutcome == "" {
@@ -991,6 +1011,31 @@ type MsgSendBatch struct {
 	FromUID      string    `json:"from_uid"`                // 模拟发送者的UID
 	Subscribers  []string  `json:"subscribers"`             // 订阅者 如果此字段有值，表示消息只发给指定的订阅者
 	Payload      []byte    `json:"payload"`                 // 消息内容
+}
+
+// MsgSendBatchItemResult carries per-subscriber send outcome metadata returned
+// by WuKongIM /message/sendbatch.
+type MsgSendBatchItemResult struct {
+	Subscriber           string `json:"subscriber"`
+	Outcome              string `json:"outcome"`
+	ErrorCode            string `json:"error_code,omitempty"`
+	Reason               string `json:"reason,omitempty"`
+	Retryable            bool   `json:"retryable"`
+	ClientMsgNo          string `json:"client_msg_no,omitempty"`
+	ClientMsgNoGenerated bool   `json:"client_msg_no_generated"`
+	MessageID            int64  `json:"message_id,omitempty"`
+	MessageSeq           uint64 `json:"message_seq,omitempty"`
+}
+
+// MsgSendBatchResp carries structured batch outcomes from WuKongIM /message/sendbatch.
+type MsgSendBatchResp struct {
+	ClientMsgNoGenerated bool                     `json:"client_msg_no_generated"`
+	FailUIDs             []string                 `json:"fail_uids"`
+	Reason               []string                 `json:"reason"`
+	FailOutcomes         []string                 `json:"fail_outcomes"`
+	Results              []MsgSendBatchItemResult `json:"results"`
+	RetrySubscribers     []string                 `json:"retry_subscribers"`
+	RetryClientMsgNos    []string                 `json:"retry_client_msg_nos"`
 }
 
 func (m *MsgSendReq) String() string {
